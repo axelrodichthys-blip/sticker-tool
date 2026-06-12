@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LINEスタンプ加工ツール</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#06c755">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="スタンプ加工">
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --accent:#06c755; --text:#222; --muted:#777; }
+  * { box-sizing:border-box; }
+  body { font-family:"Hiragino Sans","Yu Gothic UI",Meiryo,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:20px; }
+  h1 { font-size:1.3rem; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:.85rem; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:0 1px 4px rgba(0,0,0,.08); }
+  #drop { border:2px dashed #bbb; border-radius:12px; padding:32px; text-align:center; color:var(--muted); cursor:pointer; transition:.15s; }
+  #drop.over { border-color:var(--accent); background:#eafff2; }
+  #drop img { max-width:200px; max-height:200px; display:block; margin:8px auto 0; border:1px solid #ddd; }
+  .opts { display:flex; flex-wrap:wrap; gap:18px; align-items:center; }
+  .opt { display:flex; align-items:center; gap:6px; }
+  .opt label { font-size:.9rem; }
+  select,input[type=number] { padding:4px 6px; border:1px solid #ccc; border-radius:6px; font-size:.9rem; }
+  input[type=number] { width:58px; }
+  #manualGrid { display:none; gap:6px; align-items:center; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:8px; padding:10px 22px; font-size:1rem; cursor:pointer; }
+  button:disabled { background:#bbb; cursor:default; }
+  button.sec { background:#555; }
+  #status { font-size:.85rem; color:var(--muted); margin-left:10px; }
+  #results { display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:10px; }
+  .tile { border-radius:8px; padding:6px; text-align:center; font-size:.75rem; color:var(--muted); }
+  .tile canvas { width:100%; height:auto; border-radius:6px; }
+  .bg-dark .tile { background:#282c34; color:#aaa; }
+  .bg-white .tile { background:#fff; border:1px solid #eee; }
+  .bg-checker .tile { background:repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) 0 0/16px 16px; }
+  .bgsel { margin-left:auto; display:flex; gap:6px; align-items:center; font-size:.85rem; }
+</style>
+</head>
+<body>
+<h1>LINEスタンプ加工ツール</h1>
+<div class="sub">スタンプシートの分割・番号消去・背景透過・白フチ付加をブラウザだけで実行(画像は外部送信されません)</div>
+
+<div class="card" id="drop">
+  <div id="dropMsg">ここに画像をドラッグ&ドロップ、またはクリックして選択</div>
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<div class="card">
+  <div class="opts">
+    <div class="opt">
+      <label>分割:</label>
+      <select id="gridMode">
+        <option value="auto" selected>自動検出</option>
+        <option value="manual">手動指定</option>
+        <option value="none">分割しない</option>
+      </select>
+      <span id="manualGrid">
+        <input type="number" id="gRows" min="1" value="6">行 ×
+        <input type="number" id="gCols" min="1" value="4">列
+      </span>
+    </div>
+    <div class="opt"><input type="checkbox" id="optNum" checked><label for="optNum">番号消去</label></div>
+    <div class="opt"><input type="checkbox" id="optTrans" checked><label for="optTrans">背景透過</label></div>
+    <div class="opt">
+      <label>白フチ:</label>
+      <select id="outlineMode">
+        <option value="none" selected>なし</option>
+        <option value="text">文字のみ</option>
+        <option value="all">文字＋エフェクト</option>
+      </select>
+    </div>
+    <div class="opt"><label>出力:</label><input type="number" id="tw" value="370" min="50">×<input type="number" id="th" value="320" min="50">px</div>
+  </div>
+  <div style="margin-top:14px; display:flex; align-items:center;">
+    <button id="run" disabled>処理開始</button>
+    <button id="dl" class="sec" style="margin-left:10px;" disabled>ZIPダウンロード</button>
+    <span id="status"></span>
+    <span class="bgsel">プレビュー背景:
+      <select id="bgSel">
+        <option value="bg-dark" selected>ダーク</option>
+        <option value="bg-white">白</option>
+        <option value="bg-checker">市松</option>
+      </select>
+    </span>
+  </div>
+</div>
+
+<div class="card bg-dark" id="resultsWrap" style="display:none">
+  <div id="results"></div>
+</div>
+
+<script>
+"use strict";
+// ============ アルゴリズム移植元: sticker_process.ps1 (v14系) ============
+// 教訓: 座標計算の割り算は必ず Math.floor。PNG出力はRGBA順(GDI+のBGRAと異なる)。
+
+let srcImage = null;
+let outputs = [];   // {name, canvas}
+
+const $ = id => document.getElementById(id);
+const drop = $("drop"), fileIn = $("file");
+
+drop.addEventListener("click", () => fileIn.click());
+drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", e => {
+  e.preventDefault(); drop.classList.remove("over");
+  if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+});
+fileIn.addEventListener("change", () => { if (fileIn.files[0]) loadFile(fileIn.files[0]); });
+$("gridMode").addEventListener("change", () => {
+  $("manualGrid").style.display = $("gridMode").value === "manual" ? "inline-flex" : "none";
+});
+$("bgSel").addEventListener("change", () => {
+  $("resultsWrap").className = "card " + $("bgSel").value;
+});
+
+function loadFile(f) {
+  const img = new Image();
+  img.onload = () => {
+    srcImage = img;
+    $("dropMsg").innerHTML = `${f.name} (${img.width}×${img.height})<br>`;
+    const thumb = document.createElement("img");
+    thumb.src = img.src;
+    $("dropMsg").appendChild(thumb);
+    $("run").disabled = false;
+  };
+  img.src = URL.createObjectURL(f);
+}
+
+// ---------- グリッド検出 ----------
+function whiteProfiles(data, W, H) {
+  const th = 235, rowWhite = new Int32Array(H), colWhite = new Int32Array(W);
+  for (let y = 0; y < H; y++) {
+    let ro = y * W * 4;
+    for (let x = 0; x < W; x++) {
+      const o = ro + x * 4;
+      if (data[o] >= th && data[o+1] >= th && data[o+2] >= th && data[o+3] >= 200) { rowWhite[y]++; colWhite[x]++; }
+      else if (data[o+3] < 200) { rowWhite[y]++; colWhite[x]++; } // 透明も余白扱い
+    }
+  }
+  return { rowWhite, colWhite };
+}
+
+function findDividersAuto(arr, len, total) {
+  const th = total - Math.max(2, Math.floor(total * 0.005));
+  const bands = [];
+  // 画像端から1%以内に始まる/終わる白帯は外周マージン(ガターではない)として除外。
+  // 端付近のノイズピクセルでマージンが「内部の帯」と誤判定され、空の列/行が生成されるのを防ぐ
+  const edgeTol = Math.max(3, Math.floor(len * 0.01));
+  let inBand = false, bStart = 0;
+  for (let i = 0; i <= len; i++) {
+    const isSep = i < len && arr[i] >= th;
+    if (isSep && !inBand) { inBand = true; bStart = i; }
+    else if (!isSep && inBand) {
+      inBand = false;
+      const bEnd = i - 1;
+      if (bStart > edgeTol && bEnd < len - 1 - edgeTol && bEnd - bStart + 1 >= 3)
+        bands.push({ center: Math.floor((bStart + bEnd) / 2), width: bEnd - bStart + 1 });
+    }
+  }
+  // クラスタ統合(最も幅広い帯が真のガター)
+  bands.sort((a,b) => a.center - b.center);
+  const minGap = Math.floor(len * 0.04);
+  let divs = [], cluster = [];
+  const flush = () => {
+    if (!cluster.length) return;
+    cluster.sort((a,b) => b.width - a.width);
+    divs.push(cluster[0].center);
+    cluster = [];
+  };
+  for (const b of bands) {
+    if (cluster.length && b.center - cluster[cluster.length-1].center > minGap) flush();
+    cluster.push(b);
+  }
+  flush();
+  // 周期性補完(アートがガターを横切るケース)
+  if (divs.length >= 2) {
+    divs.sort((a,b) => a-b);
+    const gaps = divs.slice(1).map((d,i) => d - divs[i]).sort((a,b) => a-b);
+    const med = gaps[Math.floor(gaps.length / 2)];
+    const halfWin = Math.floor(med * 0.25);
+    const localMax = c => {
+      const lo = Math.max(0, c - halfWin), hi = Math.min(len - 1, c + halfWin);
+      let bi = lo, bv = -1;
+      for (let i = lo; i <= hi; i++) if (arr[i] > bv) { bv = arr[i]; bi = i; }
+      return bi;
+    };
+    let changed = true;
+    while (changed) {
+      changed = false;
+      divs.sort((a,b) => a-b);
+      for (let i = 1; i < divs.length; i++) {
+        if (divs[i] - divs[i-1] > med * 1.6) { divs.push(localMax(divs[i-1] + med)); changed = true; break; }
+      }
+    }
+    divs.sort((a,b) => a-b);
+    let last = divs[divs.length-1];
+    while (len - last > med * 1.45) { last = localMax(last + med); divs.push(last); }
+    divs.sort((a,b) => a-b);
+    let first = divs[0];
+    while (first > med * 1.45) { first = localMax(first - med); divs.push(first); }
+    divs = [...new Set(divs)].sort((a,b) => a-b);
+  }
+  return divs;
+}
+
+function findDividersK(arr, len, K, minSep, ss, es) {
+  const cands = [];
+  for (let i = ss; i <= es; i++) cands.push([i, arr[i]]);
+  cands.sort((a,b) => b[1] - a[1]);
+  const picked = [];
+  for (const [idx] of cands) {
+    if (picked.every(p => Math.abs(idx - p) >= minSep)) {
+      picked.push(idx);
+      if (picked.length >= K) break;
+    }
+  }
+  return picked.sort((a,b) => a-b);
+}
+
+// ---------- 番号消去(セル画像のImageDataに対して) ----------
+function eraseNumber(d, cw, ch) {
+  const darkTh = 215;
+  const scanW = Math.min(Math.floor(cw * 0.25), 80), scanH = Math.min(Math.floor(ch * 0.28), 65);
+  const isDark = new Uint8Array(scanW * scanH);
+  for (let y = 0; y < scanH; y++)
+    for (let x = 0; x < scanW; x++) {
+      const o = (y * cw + x) * 4;
+      if (d[o] < darkTh || d[o+1] < darkTh || d[o+2] < darkTh) isDark[y * scanW + x] = 1;
+    }
+  const label = new Int32Array(scanW * scanH);
+  let cur = 0;
+  for (let sy = 0; sy < scanH; sy++)
+    for (let sx = 0; sx < scanW; sx++) {
+      const pos = sy * scanW + sx;
+      if (!isDark[pos] || label[pos]) continue;
+      cur++;
+      const q = [pos], px = [pos];
+      label[pos] = cur;
+      let mnX = sx, mnY = sy, mxX = sx, mxY = sy;
+      while (q.length) {
+        const p = q.pop();
+        const x = p % scanW, y = Math.floor(p / scanW);
+        for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+          const nx = x+dx, ny = y+dy;
+          if (nx<0||nx>=scanW||ny<0||ny>=scanH) continue;
+          const np = ny*scanW+nx;
+          if (isDark[np] && !label[np]) {
+            label[np] = cur; q.push(np); px.push(np);
+            if (nx<mnX)mnX=nx; if (ny<mnY)mnY=ny; if (nx>mxX)mxX=nx; if (ny>mxY)mxY=ny;
+          }
+        }
+      }
+      const bw = mxX-mnX+1, bh = mxY-mnY+1;
+      let chroma = 0;
+      for (const p of px) {
+        const o = (Math.floor(p/scanW)*cw + p%scanW)*4;
+        chroma += Math.max(d[o],d[o+1],d[o+2]) - Math.min(d[o],d[o+1],d[o+2]);
+      }
+      const ok = mnX<=50 && mnY<=50 && bw<=55 && bh<=40 &&
+                 mxY < scanH-5 && mxX < scanW-5 && chroma/px.length < 25;
+      if (!ok) continue;
+      // 本体を白に + bounded achromatic flood
+      const seen = new Set(), fq = [];
+      for (const p of px) {
+        const ck = Math.floor(p/scanW)*cw + p%scanW;
+        if (!seen.has(ck)) { seen.add(ck); fq.push(ck); }
+      }
+      const fm = 10;
+      const bx0 = Math.max(0,mnX-fm), by0 = Math.max(0,mnY-fm),
+            bx1 = Math.min(cw-1,mxX+fm), by1 = Math.min(ch-1,mxY+fm);
+      while (fq.length) {
+        const ck = fq.pop();
+        const cx = ck % cw, cy = Math.floor(ck / cw);
+        const o = ck*4;
+        d[o]=255; d[o+1]=255; d[o+2]=255; d[o+3]=255;
+        for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+          const nx = cx+dx, ny = cy+dy;
+          if (nx<bx0||nx>bx1||ny<by0||ny>by1) continue;
+          const nk = ny*cw+nx;
+          if (seen.has(nk)) continue;
+          seen.add(nk);
+          const no = nk*4;
+          const mn = Math.min(d[no],d[no+1],d[no+2]), mx = Math.max(d[no],d[no+1],d[no+2]);
+          if (mn >= 170 && mx-mn < 22) fq.push(nk);
+        }
+      }
+    }
+}
+
+// ---------- 背景透過(370×320キャンバスのImageDataに対して) ----------
+function applyTransparency(d, W, H, numberErased) {
+  const N = W * H;
+  const minC = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const o = i*4;
+    minC[i] = Math.min(d[o], d[o+1], d[o+2]);
+  }
+  // erosion-protected flood
+  const bgMask = new Uint8Array(N), safeBg = new Uint8Array(N);
+  for (let i = 0; i < N; i++) if (minC[i] >= 240) bgMask[i] = 1;
+  for (let y = 1; y < H-1; y++)
+    for (let x = 1; x < W-1; x++) {
+      const p = y*W+x;
+      if (!bgMask[p]) continue;
+      const nc = bgMask[p-1]+bgMask[p+1]+bgMask[p-W]+bgMask[p+W];
+      if (nc >= 3) safeBg[p] = 1;
+    }
+  for (let x = 0; x < W; x++) { if (bgMask[x]) safeBg[x]=1; const p=(H-1)*W+x; if (bgMask[p]) safeBg[p]=1; }
+  for (let y = 0; y < H; y++) { const p=y*W; if (bgMask[p]) safeBg[p]=1; const p2=y*W+W-1; if (bgMask[p2]) safeBg[p2]=1; }
+
+  const isTrans = new Uint8Array(N);
+  const stack = [];
+  for (let x = 0; x < W; x++) { stack.push(x, (H-1)*W+x); }
+  for (let y = 0; y < H; y++) { stack.push(y*W, y*W+W-1); }
+  while (stack.length) {
+    const k = stack.pop();
+    if (isTrans[k] || !safeBg[k]) continue;
+    isTrans[k] = 1;
+    const x = k % W, y = Math.floor(k / W);
+    if (x>0) stack.push(k-1);
+    if (x<W-1) stack.push(k+1);
+    if (y>0) stack.push(k-W);
+    if (y<H-1) stack.push(k+W);
+  }
+
+  // 3px band BFS (8連結)
+  const bandDepth = 3;
+  const dist = new Int32Array(N).fill(999);
+  let bq = [];
+  for (let i = 0; i < N; i++) if (isTrans[i]) { dist[i]=0; bq.push(i); }
+  while (bq.length) {
+    const nq = [];
+    for (const k of bq) {
+      const dk = dist[k];
+      if (dk >= bandDepth) continue;
+      const x = k % W, y = Math.floor(k / W);
+      for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,1],[-1,1],[1,-1]]) {
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const np = ny*W+nx;
+        if (isTrans[np]) continue;
+        if (dist[np] > dk+1) { dist[np]=dk+1; nq.push(np); }
+      }
+    }
+    bq = nq;
+  }
+
+  // 色付きCCラベリング
+  const pkMinC = 195, ringBig = 3000;
+  const colLabel = new Int32Array(N);
+  const colSizes = [0];
+  let nl = 0;
+  for (let i = 0; i < N; i++) {
+    if (colLabel[i] || isTrans[i] || minC[i] >= pkMinC) continue;
+    nl++;
+    const q = [i]; colLabel[i] = nl;
+    let size = 0;
+    while (q.length) {
+      const k = q.pop(); size++;
+      const x = k % W, y = Math.floor(k / W);
+      for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const np = ny*W+nx;
+        if (colLabel[np] || isTrans[np] || minC[np] >= pkMinC) continue;
+        colLabel[np] = nl; q.push(np);
+      }
+    }
+    colSizes.push(size);
+  }
+
+  // ポケット透過(囲むCCサイズ+リング輝度で判定)
+  const pocket = new Uint8Array(N), pkSeen = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    if (pkSeen[i]) continue;
+    pkSeen[i] = 1;
+    if (isTrans[i] || minC[i] < pkMinC || dist[i] <= bandDepth) continue;
+    const q = [i], members = [i];
+    let maxRing = 0, lumaSum = 0, lumaN = 0;
+    while (q.length) {
+      const k = q.pop();
+      const x = k % W, y = Math.floor(k / W);
+      for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const np = ny*W+nx;
+        const lab = colLabel[np];
+        if (lab > 0) {
+          if (colSizes[lab] > maxRing) maxRing = colSizes[lab];
+          const o = np*4;
+          lumaSum += 0.299*d[o] + 0.587*d[o+1] + 0.114*d[o+2];
+          lumaN++;
+          continue;
+        }
+        if (pkSeen[np]) continue;
+        pkSeen[np] = 1;
+        if (isTrans[np] || minC[np] < pkMinC || dist[np] <= bandDepth) continue;
+        q.push(np); members.push(np);
+      }
+    }
+    const avgLuma = lumaN ? lumaSum/lumaN : 255;
+    if (members.length >= 4 && members.length <= 900 && maxRing > 0 && maxRing < ringBig && avgLuma < 185) {
+      for (const m of members) pocket[m] = 1;
+      for (const m of members) {
+        const mx = m % W, my = Math.floor(m / W);
+        for (let dy=-2; dy<=2; dy++) for (let dx=-2; dx<=2; dx++) {
+          const nx=mx+dx, ny=my+dy;
+          if (nx<0||nx>=W||ny<0||ny>=H) continue;
+          pocket[ny*W+nx] = 1;
+        }
+      }
+    }
+  }
+
+  // アルファ適用(輝度ランプ)
+  for (let i = 0; i < N; i++) {
+    const o = i*4;
+    if (isTrans[i]) { d[o+3] = 0; continue; }
+    if (dist[i] <= bandDepth || pocket[i]) {
+      const luma = 0.299*d[o] + 0.587*d[o+1] + 0.114*d[o+2];
+      let a;
+      if (luma >= 240) a = 0;
+      else if (luma <= 70) a = 255;
+      else a = Math.round((240 - luma) * 255 / 170);
+      d[o+3] = Math.max(0, Math.min(255, a));
+    }
+  }
+
+  // コーナーゴースト除去(番号消去時のみ)
+  if (numberErased) {
+    for (let y = 0; y < 52; y++)
+      for (let x = 0; x < 58; x++) {
+        const o = (y*W+x)*4;
+        if (d[o+3] === 0) continue;
+        const mn = Math.min(d[o],d[o+1],d[o+2]), mx = Math.max(d[o],d[o+1],d[o+2]);
+        if (mn >= 135 && mx-mn < 30) d[o+3] = 0;
+      }
+    const czW = 82, czH = 74;
+    const seen = new Uint8Array(czW * czH);
+    for (let sy = 0; sy < czH; sy++)
+      for (let sx = 0; sx < czW; sx++) {
+        const sp = sy*czW+sx;
+        if (seen[sp]) continue;
+        if (d[(sy*W+sx)*4+3] === 0) { seen[sp]=1; continue; }
+        const q = [sp], members = [sp];
+        seen[sp] = 1;
+        let touches = false;
+        while (q.length) {
+          const cp = q.pop();
+          const cx = cp % czW, cy = Math.floor(cp / czW);
+          if (cx === czW-1 || cy === czH-1) touches = true;
+          for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+            const nx=cx+dx, ny=cy+dy;
+            if (nx<0||nx>=czW||ny<0||ny>=czH) continue;
+            const np = ny*czW+nx;
+            if (seen[np]) continue;
+            seen[np] = 1;
+            if (d[(ny*W+nx)*4+3] === 0) continue;
+            q.push(np); members.push(np);
+          }
+        }
+        if (!touches && members.length <= 900)
+          for (const m of members) d[(Math.floor(m/czW)*W + m%czW)*4+3] = 0;
+      }
+  }
+}
+
+// ---------- 白フチ ----------
+// mode: "all" = 文字＋エフェクト(小CC全部) / "text" = 文字のみ
+// 文字判定: 小CCを平均色でクラスタリングし、合計画素数が最大のクラスタ=文字色とみなす
+// (文字は1スタンプ内で同系色。黄色キラキラ等のエフェクトは色が離れるため除外される)
+function applyOutline(d, W, H, mode) {
+  const N = W*H, bigCC = 6000, outR = 5, featherR = 7;
+  const content = new Uint8Array(N);
+  for (let i = 0; i < N; i++) if (d[i*4+3] > 100) content[i] = 1;
+  const lab = new Int32Array(N);
+  let nl = 0;
+  const ccList = [];
+  for (let i = 0; i < N; i++) {
+    if (!content[i] || lab[i]) continue;
+    nl++;
+    const q = [i], members = [i];
+    lab[i] = nl;
+    let sr = 0, sg = 0, sb = 0;
+    while (q.length) {
+      const k = q.pop();
+      const o = k*4;
+      sr += d[o]; sg += d[o+1]; sb += d[o+2];
+      const x = k % W, y = Math.floor(k / W);
+      for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const np = ny*W+nx;
+        if (content[np] && !lab[np]) { lab[np]=nl; q.push(np); members.push(np); }
+      }
+    }
+    if (members.length < bigCC) {
+      const m = members.length;
+      ccList.push({ members, r: sr/m, g: sg/m, b: sb/m, mass: m });
+    }
+  }
+  let srcCCs = ccList;
+  if (mode === "text" && ccList.length > 0) {
+    const clusters = [];
+    for (const cc of [...ccList].sort((a,b) => b.mass - a.mass)) {
+      let hit = null;
+      for (const cl of clusters) {
+        const dr = cc.r - cl.r, dg = cc.g - cl.g, db = cc.b - cl.b;
+        if (Math.sqrt(dr*dr + dg*dg + db*db) < 70) { hit = cl; break; }
+      }
+      if (hit) {
+        const tm = hit.mass + cc.mass;
+        hit.r = (hit.r*hit.mass + cc.r*cc.mass) / tm;
+        hit.g = (hit.g*hit.mass + cc.g*cc.mass) / tm;
+        hit.b = (hit.b*hit.mass + cc.b*cc.mass) / tm;
+        hit.mass = tm;
+        hit.ccs.push(cc);
+      } else {
+        clusters.push({ r: cc.r, g: cc.g, b: cc.b, mass: cc.mass, ccs: [cc] });
+      }
+    }
+    clusters.sort((a,b) => b.mass - a.mass);
+    srcCCs = clusters[0].ccs;
+  }
+  const srcMask = new Uint8Array(N);
+  for (const cc of srcCCs) for (const m of cc.members) srcMask[m] = 1;
+  const dist = new Int32Array(N).fill(9999);
+  let bq = [];
+  for (let i = 0; i < N; i++) if (srcMask[i]) { dist[i]=0; bq.push(i); }
+  while (bq.length) {
+    const nq = [];
+    for (const k of bq) {
+      const dk = dist[k];
+      if (dk >= featherR) continue;
+      const x = k % W, y = Math.floor(k / W);
+      for (const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,1],[-1,1],[1,-1]]) {
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const np = ny*W+nx;
+        if (dist[np] <= dk+1) continue;
+        dist[np] = dk+1;
+        nq.push(np);
+      }
+    }
+    bq = nq;
+  }
+  for (let i = 0; i < N; i++) {
+    const dv = dist[i];
+    if (dv === 0 || dv > featherR) continue;
+    const o = i*4, curA = d[o+3];
+    if (curA >= 200) continue;
+    const newA = dv <= outR ? 255 : Math.round(255 * (featherR - dv) / (featherR - outR));
+    if (newA <= curA) continue;
+    if (curA > 0) {
+      const af = curA / 255;
+      d[o]   = Math.round(d[o]*af + 255*(1-af));
+      d[o+1] = Math.round(d[o+1]*af + 255*(1-af));
+      d[o+2] = Math.round(d[o+2]*af + 255*(1-af));
+    } else { d[o]=255; d[o+1]=255; d[o+2]=255; }
+    d[o+3] = newA;
+  }
+}
+
+// ---------- メイン処理 ----------
+$("run").addEventListener("click", async () => {
+  if (!srcImage) return;
+  $("run").disabled = true; $("dl").disabled = true;
+  $("status").textContent = "処理中...";
+  await new Promise(r => setTimeout(r, 30));
+  try {
+    outputs = [];
+    const W = srcImage.width, H = srcImage.height;
+    const sc = document.createElement("canvas");
+    sc.width = W; sc.height = H;
+    const sctx = sc.getContext("2d", { willReadFrequently: true });
+    sctx.drawImage(srcImage, 0, 0);
+    const srcData = sctx.getImageData(0, 0, W, H).data;
+
+    const doNum = $("optNum").checked;
+    const doTrans = $("optTrans").checked;
+    const outlineMode = $("outlineMode").value;
+    const TW = parseInt($("tw").value) || 370, TH = parseInt($("th").value) || 320;
+    const mode = $("gridMode").value;
+
+    // セル矩形リスト
+    const cells = [];
+    const inset = 5;
+    if (mode === "none") {
+      cells.push({x:0, y:0, w:W, h:H});
+    } else {
+      const { rowWhite, colWhite } = whiteProfiles(srcData, W, H);
+      let rowDiv, colDiv;
+      if (mode === "auto") {
+        rowDiv = findDividersAuto(rowWhite, H, W);
+        colDiv = findDividersAuto(colWhite, W, H);
+      } else {
+        const nR = parseInt($("gRows").value)||1, nC = parseInt($("gCols").value)||1;
+        rowDiv = nR > 1 ? findDividersK(rowWhite, H, nR-1, Math.floor(H/nR*0.5), 50, H-50) : [];
+        colDiv = nC > 1 ? findDividersK(colWhite, W, nC-1, Math.floor(W/nC*0.5), 50, W-50) : [];
+      }
+      const rs = [0, ...rowDiv.map(dv=>dv+inset)], re = [...rowDiv.map(dv=>dv-inset), H-1];
+      const cs = [0, ...colDiv.map(dv=>dv+inset)], ce = [...colDiv.map(dv=>dv-inset), W-1];
+      for (let r = 0; r < rs.length; r++)
+        for (let c = 0; c < cs.length; c++)
+          cells.push({x:cs[c], y:rs[r], w:ce[c]-cs[c]+1, h:re[r]-rs[r]+1});
+      $("status").textContent = `グリッド: ${rs.length}行×${cs.length}列 = ${cells.length}個 処理中...`;
+      await new Promise(r => setTimeout(r, 30));
+    }
+
+    let idx = 0, processed = 0;
+    for (const cell of cells) {
+      processed++;
+      // 空セルフィルタ: コンテンツ画素(非白・不透明)がほぼ無いセルはスキップ
+      // (余白マージンが列/行として誤検出された場合の真っ黒画像を防ぐ)
+      let contentPx = 0;
+      outer:
+      for (let y = cell.y; y < cell.y + cell.h; y += 2) {
+        const ro = y * W * 4;
+        for (let x = cell.x; x < cell.x + cell.w; x += 2) {
+          const o = ro + x * 4;
+          if (srcData[o+3] > 200 && Math.min(srcData[o], srcData[o+1], srcData[o+2]) < 235) {
+            contentPx++;
+            if (contentPx >= 40) break outer;
+          }
+        }
+      }
+      if (contentPx < 40) continue;
+      idx++;
+      // セル切り出し(白 or 透明バッキング)
+      const cc = document.createElement("canvas");
+      cc.width = cell.w; cc.height = cell.h;
+      const cctx = cc.getContext("2d", { willReadFrequently: true });
+      if (!doTrans) cctx.clearRect(0,0,cell.w,cell.h);
+      else { cctx.fillStyle = "#fff"; cctx.fillRect(0,0,cell.w,cell.h); }
+      cctx.drawImage(srcImage, cell.x, cell.y, cell.w, cell.h, 0, 0, cell.w, cell.h);
+
+      if (doNum) {
+        const cid = cctx.getImageData(0,0,cell.w,cell.h);
+        eraseNumber(cid.data, cell.w, cell.h);
+        cctx.putImageData(cid, 0, 0);
+      }
+
+      // ターゲットへ縮小
+      const oc = document.createElement("canvas");
+      oc.width = TW; oc.height = TH;
+      const octx = oc.getContext("2d", { willReadFrequently: true });
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = "high";
+      if (doTrans) { octx.fillStyle = "#fff"; octx.fillRect(0,0,TW,TH); }
+      const scale = Math.min(TW/cell.w, TH/cell.h);
+      const nw = Math.floor(cell.w*scale), nh = Math.floor(cell.h*scale);
+      octx.drawImage(cc, Math.floor((TW-nw)/2), Math.floor((TH-nh)/2), nw, nh);
+
+      const od = octx.getImageData(0,0,TW,TH);
+      if (doTrans) applyTransparency(od.data, TW, TH, doNum);
+      if (outlineMode !== "none") applyOutline(od.data, TW, TH, outlineMode);
+      octx.putImageData(od, 0, 0);
+
+      outputs.push({ name: `sticker_${String(idx).padStart(2,"0")}.png`, canvas: oc });
+      if (idx % 4 === 0) {
+        $("status").textContent = `${idx}/${cells.length} 完了...`;
+        await new Promise(r => setTimeout(r, 1));
+      }
+    }
+
+    // プレビュー表示
+    const res = $("results");
+    res.innerHTML = "";
+    for (const o of outputs) {
+      const tile = document.createElement("div");
+      tile.className = "tile";
+      tile.appendChild(o.canvas);
+      const cap = document.createElement("div");
+      cap.textContent = o.name;
+      tile.appendChild(cap);
+      res.appendChild(tile);
+    }
+    $("resultsWrap").style.display = "";
+    $("resultsWrap").className = "card " + $("bgSel").value;
+    $("status").textContent = `完了: ${outputs.length}個`;
+    $("dl").disabled = false;
+  } catch (err) {
+    $("status").textContent = "エラー: " + err.message;
+    console.error(err);
+  }
+  $("run").disabled = false;
+});
+
+// ---------- ZIP (STORE/無圧縮) ----------
+const crcTable = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function buildZip(files) {  // files: [{name, data:Uint8Array}]
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const nameB = enc.encode(f.name);
+    const crc = crc32(f.data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, 20, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, f.data.length, true);
+    lh.setUint32(22, f.data.length, true);
+    lh.setUint16(26, nameB.length, true);
+    parts.push(new Uint8Array(lh.buffer), nameB, f.data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true);
+    ch.setUint16(6, 20, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, f.data.length, true);
+    ch.setUint32(24, f.data.length, true);
+    ch.setUint16(28, nameB.length, true);
+    ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), nameB);
+    offset += 30 + nameB.length + f.data.length;
+  }
+  let cdSize = 0;
+  for (const c of central) cdSize += c.length;
+  const eocd = new DataView(new ArrayBuffer(22));
+  eocd.setUint32(0, 0x06054b50, true);
+  eocd.setUint16(8, files.length, true);
+  eocd.setUint16(10, files.length, true);
+  eocd.setUint32(12, cdSize, true);
+  eocd.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(eocd.buffer)], { type: "application/zip" });
+}
+
+$("dl").addEventListener("click", async () => {
+  $("status").textContent = "ZIP作成中...";
+  const files = [];
+  for (const o of outputs) {
+    const blob = await new Promise(r => o.canvas.toBlob(r, "image/png"));
+    files.push({ name: o.name, data: new Uint8Array(await blob.arrayBuffer()) });
+  }
+  const zip = buildZip(files);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(zip);
+  a.download = "stickers.zip";
+  a.click();
+  $("status").textContent = `ZIPダウンロード完了 (${files.length}個)`;
+});
+
+// ---------- PWA: Service Worker登録(http/https配信時のみ。file://では通常ツールとして動作) ----------
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+</script>
+</body>
+</html>
